@@ -2,6 +2,7 @@ import os
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 from gi.repository import Gio, GLib
 
@@ -23,7 +24,11 @@ def prop(destination, path, interface, name):
 
 
 with tempfile.TemporaryDirectory() as config:
-    env = {**os.environ, "XDG_CONFIG_HOME": config, "QT_QPA_PLATFORM": "wayland"}
+    runtime = Path(config) / "runtime"
+    runtime.mkdir(mode=0o700)
+    wayland = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
+    env = {**os.environ, "XDG_CONFIG_HOME": config, "XDG_RUNTIME_DIR": str(runtime),
+           "WAYLAND_DISPLAY": str(wayland), "QT_QPA_PLATFORM": "wayland"}
     process = subprocess.Popen(["./build/dns-switcher"], env=env)
     try:
         deadline = time.monotonic() + 6
@@ -43,9 +48,15 @@ with tempfile.TemporaryDirectory() as config:
                 assert title in {"DNS Switcher", "dns-switcher"}, title
                 menu = prop(destination, path, item, "Menu")
                 _, layout = call(destination, menu, "com.canonical.dbusmenu", "GetLayout",
-                                 V("(iias)", (0, 1, [])))
+                                 V("(iias)", (0, 2, [])))
                 labels = [props.get("label", "") for _, props, _ in layout[2]]
-                assert {"DNS роутера", "Настройки…", "Выход"}.issubset(labels), labels
+                assert {"DNS роутера", "Добавить DNS…", "Управление", "Выход"}.issubset(labels), labels
+                assert "Проверить серверы…" not in labels and "Открыть DNS Switcher" not in labels, labels
+                assert sum(bool(label) for label in labels) == 5, labels
+                _, _, subitems = next(node for node in layout[2] if node[1].get("label") == "Управление")
+                assert {node[1].get("label") for node in subitems} == {
+                    "Расширенные настройки…", "Подробности DNS…", "Проверить серверы",
+                }, subitems
                 if not any(props.get("enabled") is False for _, props, _ in layout[2]):
                     continue
                 print("PASS Ryoku Wayland tray registration and exported menu")

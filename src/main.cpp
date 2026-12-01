@@ -1,4 +1,5 @@
 #include "networkmanager.h"
+#include "profiledialog.h"
 
 #include <QAction>
 #include <QApplication>
@@ -12,13 +13,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
-#include <QLineEdit>
 #include <QListWidget>
 #include <QLockFile>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
-#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSessionManager>
 #include <QSocketNotifier>
@@ -69,58 +68,10 @@ QIcon trayIcon(const QColor &color)
     return QIcon(pixmap);
 }
 
-std::optional<Profile> editProfile(QWidget *parent, const Profile &original)
-{
-    QDialog dialog(parent);
-    dialog.setWindowTitle("Профиль DNS");
-    auto *layout = new QFormLayout(&dialog);
-    auto *name = new QLineEdit(original.name, &dialog);
-    name->setMaxLength(60);
-    auto *protocol = new QComboBox(&dialog);
-    protocol->addItems({"Обычный DNS", "DNS-over-TLS"});
-    protocol->setCurrentIndex(original.tls ? 1 : 0);
-    auto *servers = new QPlainTextEdit(&dialog);
-    QStringList addresses;
-    for (const auto &server : original.servers)
-        addresses.append(server.text());
-    servers->setPlainText(addresses.join('\n'));
-    auto *hint = new QLabel(&dialog);
-    const auto setHint = [hint](int index) {
-        hint->setText(index ? "Один сервер на строку, например 1.1.1.1#cloudflare-dns.com"
-                            : "Один IPv4 или IPv6 адрес на строку, например 1.1.1.1");
-    };
-    setHint(protocol->currentIndex());
-    QObject::connect(protocol, &QComboBox::currentIndexChanged, &dialog, setHint);
-    layout->addRow("Имя", name);
-    layout->addRow("Протокол", protocol);
-    layout->addRow("Серверы", servers);
-    layout->addRow(hint);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addRow(buttons);
-    std::optional<Profile> result;
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        try {
-            Profile profile{name->text().trimmed(), {}, protocol->currentIndex() == 1};
-            for (const auto &line : servers->toPlainText().split('\n'))
-                if (!line.trimmed().isEmpty())
-                    profile.servers.append(parseServer(line, profile.tls));
-            validate({{profile}, {}, false});
-            result = profile;
-            dialog.accept();
-        } catch (const std::exception &error) {
-            QMessageBox::warning(&dialog, title, exceptionText(error));
-        }
-    });
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    dialog.resize(510, 270);
-    dialog.exec();
-    return result;
-}
-
 std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link> &links)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle("Настройки DNS Switcher");
+    dialog.setWindowTitle("Расширенные настройки DNS");
     auto *layout = new QVBoxLayout(&dialog);
     auto *form = new QFormLayout;
     auto *target = new QComboBox(&dialog);
@@ -137,16 +88,14 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
     auto *list = new QListWidget(&dialog);
     layout->addWidget(list, 1);
     auto *row = new QHBoxLayout;
-    auto *add = new QPushButton("Добавить…", &dialog);
     auto *edit = new QPushButton("Изменить…", &dialog);
     auto *remove = new QPushButton("Удалить", &dialog);
     auto *up = new QPushButton("Выше", &dialog);
     auto *down = new QPushButton("Ниже", &dialog);
-    for (auto *button : {add, edit, remove, up, down})
+    for (auto *button : {edit, remove, up, down})
         row->addWidget(button);
     layout->addLayout(row);
     const auto updateButtons = [&](int selected) {
-        add->setEnabled(draft.profiles.size() < maxProfiles);
         edit->setEnabled(selected >= 0);
         remove->setEnabled(selected >= 0);
         up->setEnabled(selected > 0);
@@ -161,25 +110,15 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
     };
     QObject::connect(list, &QListWidget::currentRowChanged, &dialog, updateButtons);
     const auto changeProfile = [&](int index) {
-        const auto edited = editProfile(&dialog, index < 0 ? Profile{} : draft.profiles[index]);
-        if (!edited)
-            return;
-        auto candidate = draft;
-        if (index < 0) {
-            index = candidate.profiles.size();
-            candidate.profiles.append(*edited);
-        } else {
-            candidate.profiles[index] = *edited;
-        }
-        try {
+        ProfileDialog editor(&dialog, draft.profiles[index], [&](const Profile &edited) {
+            auto candidate = draft;
+            candidate.profiles[index] = edited;
             validate(candidate);
             draft = candidate;
+        });
+        if (editor.exec() == QDialog::Accepted)
             reload(index);
-        } catch (const std::exception &error) {
-            QMessageBox::warning(&dialog, title, exceptionText(error));
-        }
     };
-    QObject::connect(add, &QPushButton::clicked, &dialog, [&] { changeProfile(-1); });
     QObject::connect(edit, &QPushButton::clicked, &dialog, [&] { changeProfile(list->currentRow()); });
     QObject::connect(list, &QListWidget::itemDoubleClicked, &dialog, [&] { changeProfile(list->currentRow()); });
     QObject::connect(remove, &QPushButton::clicked, &dialog, [&] {
@@ -205,6 +144,8 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
     description->setWordWrap(true);
     layout->addWidget(description);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Save)->setText("Сохранить");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -286,7 +227,7 @@ public:
         auto *profiles = new QPushButton("Меню DNS", &window_);
         profiles->setMenu(&menu_);
         buttons->addWidget(profiles);
-        auto *settings = new QPushButton("Настройки…", &window_);
+        auto *settings = new QPushButton("Расширенные настройки…", &window_);
         connect(settings, &QPushButton::clicked, this, [this] { settingsDialog(); });
         buttons->addWidget(settings);
         update();
@@ -434,16 +375,35 @@ private:
         try {
             saveConfig(configPath_, *edited);
             failover_.reset();
-            config_ = *edited;
-        if (config_.targetUuid != (live_.target ? live_.target->uuid : QString())) {
+            if (edited->targetUuid != config_.targetUuid) {
                 live_.target.reset();
                 live_.state.reset();
             }
+            config_ = *edited;
             update();
             start(Job::Refresh);
         } catch (const std::exception &error) {
             message(exceptionText(error), true);
             update();
+        }
+    }
+
+    void addDialog()
+    {
+        if (worker_ || editing_ || closing_ || !configError_.isEmpty() || config_.profiles.size() >= maxProfiles)
+            return;
+        editing_ = true;
+        ProfileDialog editor(window_.isVisible() ? &window_ : nullptr, {}, [this](const Profile &profile) {
+            auto updated = config_;
+            updated.profiles.append(profile);
+            saveConfig(configPath_, updated);
+            config_ = std::move(updated);
+        });
+        const auto saved = editor.exec() == QDialog::Accepted;
+        editing_ = false;
+        if (saved && !closing_) {
+            message("Профиль сохранён. Чтобы переключить DNS, выберите «Применить» в меню трея.", false);
+            QTimer::singleShot(0, this, [this] { update(); });
         }
     }
 
@@ -487,12 +447,12 @@ private:
         tray_.setToolTip(status.mid(0, 4).join('\n'));
 
         menu_.clear();
-        for (const auto &line : status.mid(0, 4))
-            menu_.addAction(menuText(line))->setEnabled(false);
+        auto current = "Текущий DNS: " + mode;
+        if (!masks.isEmpty())
+            current += " · другой маршрут";
         if (!progress_.isEmpty())
-            menu_.addAction(menuText(progress_))->setEnabled(false);
-        if (!lastMessage_.isEmpty())
-            menu_.addAction(menuText(lastMessage_.section('\n', 0, 0).left(105)))->setEnabled(false);
+            current = progress_;
+        menu_.addAction(menuText(current))->setEnabled(false);
         menu_.addSeparator();
         const bool available = !closing_ && !worker_ && !editing_;
         const auto router = menu_.addAction("DNS роутера", this, [this] { start(Job::Router); });
@@ -500,18 +460,22 @@ private:
         router->setCheckable(true);
         router->setChecked(selected.router);
         for (int i = 0; i < config_.profiles.size(); ++i) {
-            auto *action = menu_.addAction(menuText(config_.profiles[i].name), this, [this, i] { start(Job::Apply, i); });
+            auto *action = menu_.addAction(menuText("Применить " + config_.profiles[i].name),
+                this, [this, i] { start(Job::Apply, i); });
             action->setCheckable(true);
             action->setChecked(i == selected.profile);
             action->setEnabled(available && live_.target.has_value());
         }
-        auto *samples = menu_.addMenu("Проверить серверы…");
+        menu_.addSeparator();
+        menu_.addAction("Добавить DNS…", this, [this] { addDialog(); })
+            ->setEnabled(available && configError_.isEmpty() && config_.profiles.size() < maxProfiles);
+        auto *manage = menu_.addMenu("Управление");
+        manage->addAction("Расширенные настройки…", this, [this] { settingsDialog(); })->setEnabled(available);
+        manage->addAction("Подробности DNS…", this, [this] { showWindow(); });
+        auto *samples = manage->addMenu("Проверить серверы");
         samples->setEnabled(available && live_.target && !config_.profiles.isEmpty());
         for (int i = 0; i < config_.profiles.size(); ++i)
             samples->addAction(menuText(config_.profiles[i].name), this, [this, i] { start(Job::Sample, i); });
-        menu_.addSeparator();
-        menu_.addAction("Настройки…", this, [this] { settingsDialog(); })->setEnabled(available);
-        menu_.addAction("Открыть DNS Switcher", this, [this] { showWindow(); });
         menu_.addAction("Выход", this, [this] { shutdown(); })->setEnabled(!closing_);
     }
 

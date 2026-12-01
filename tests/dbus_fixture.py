@@ -248,7 +248,7 @@ def use_tray():
                          Gio.DBusCallFlags.NONE, 1500).unpack()[0]
     layout = bus.call_sync(tray_owner, menu, "com.canonical.dbusmenu", "GetLayout",
                            V("(iias)", (0, 1, [])), None, Gio.DBusCallFlags.NONE, 1500).unpack()[1]
-    if not any("Wired connection 1" in props.get("label", "") for _, props, _ in layout[2]):
+    if not any(props.get("label", "").startswith("Текущий DNS: DNS роутера") for _, props, _ in layout[2]):
         return
     router = [item for item, props, _ in layout[2]
               if props.get("label") == "DNS роутера" and props.get("enabled", True)]
@@ -288,8 +288,12 @@ with tempfile.TemporaryDirectory() as temporary:
             "IsStatusNotifierHostRegistered": ("b", True), "RegisteredStatusNotifierItems": ("as", []),
             "ProtocolVersion": ("i", 0),
         }, {"RegisterStatusNotifierItem": (["s"], [], register_tray)})
+        runtime = Path(temporary) / "runtime"
+        runtime.mkdir(mode=0o700)
+        wayland = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
         env = {**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
-               "XDG_CONFIG_HOME": temporary, "QT_QPA_PLATFORM": "wayland"}
+               "XDG_CONFIG_HOME": temporary, "XDG_RUNTIME_DIR": str(runtime),
+               "WAYLAND_DISPLAY": str(wayland), "QT_QPA_PLATFORM": "wayland"}
         process = subprocess.Popen(["./build/dns-switcher"], env=env)
     else:
         process = subprocess.Popen(["./build/tests", "--wire"])

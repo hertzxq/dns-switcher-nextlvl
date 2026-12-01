@@ -12,7 +12,7 @@ DESKTOP = org.ryoku.DnsSwitcher.desktop
 .PHONY: all test clean install uninstall
 all: build/dns-switcher
 
-build/dns-switcher: $(CORE) build/main.o
+build/dns-switcher: $(CORE) build/main.o build/profiledialog.o
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 build/tests: $(CORE) build/tests.o
@@ -21,13 +21,19 @@ build/tests: $(CORE) build/tests.o
 build/tests.o: tests/tests.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
+build/profile-dialog-test: build/profile_dialog_test.o build/profiledialog.o build/profiles.o
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+build/profile_dialog_test.o: tests/profile_dialog.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
 build/%.o: src/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
 build:
 	mkdir -p $@
 
-test: build/tests
+test: build/tests build/profile-dialog-test
 	sh tests/run.sh
 
 install: build/dns-switcher
