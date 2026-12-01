@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DNS Switcher
+Comment=Switch DNS profiles for an active physical connection
+Comment[ru]=Переключение профилей DNS для активного физического подключения
+Exec=dns-switcher
+Icon=network-wired
+Terminal=false
+Categories=Network;
+StartupNotify=false
