@@ -46,17 +46,18 @@ with tempfile.TemporaryDirectory() as config:
                 path = "/" + path
                 title = prop(destination, path, item, "Title")
                 assert title in {"DNS Switcher", "dns-switcher"}, title
+                pixmaps = prop(destination, path, item, "IconPixmap")
+                assert any(width >= 16 and height >= 16 and len(data) == width * height * 4
+                           for width, height, data in pixmaps), "No rendered tray status icon"
                 menu = prop(destination, path, item, "Menu")
                 _, layout = call(destination, menu, "com.canonical.dbusmenu", "GetLayout",
                                  V("(iias)", (0, 2, [])))
                 labels = [props.get("label", "") for _, props, _ in layout[2]]
-                assert {"DNS роутера", "Добавить DNS…", "Управление", "Выход"}.issubset(labels), labels
+                assert {"DNS роутера", "Добавить DNS…", "Управление…", "Выход"}.issubset(labels), labels
                 assert "Проверить серверы…" not in labels and "Открыть DNS Switcher" not in labels, labels
                 assert sum(bool(label) for label in labels) == 5, labels
-                _, _, subitems = next(node for node in layout[2] if node[1].get("label") == "Управление")
-                assert {node[1].get("label") for node in subitems} == {
-                    "Расширенные настройки…", "Подробности DNS…", "Проверить серверы",
-                }, subitems
+                _, manage, subitems = next(node for node in layout[2] if node[1].get("label") == "Управление…")
+                assert not subitems and manage.get("children-display") != "submenu", manage
                 if not any(props.get("enabled") is False for _, props, _ in layout[2]):
                     continue
                 print("PASS Ryoku Wayland tray registration and exported menu")

@@ -1,3 +1,4 @@
+#include "icons.h"
 #include "networkmanager.h"
 #include "profiledialog.h"
 
@@ -17,12 +18,14 @@
 #include <QLockFile>
 #include <QMenu>
 #include <QMessageBox>
-#include <QPainter>
+#include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSessionManager>
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
+#include <QTabWidget>
 #include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -52,29 +55,44 @@ QString menuText(QString text)
     return text.replace('&', "&&");
 }
 
-QIcon trayIcon(const QColor &color)
-{
-    QPixmap pixmap(48, 48);
-    pixmap.fill(Qt::transparent);
-    QPainter painter(&pixmap);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(QPen(QColor("#18212a"), 4));
-    painter.setBrush(color);
-    painter.drawEllipse(QRectF(5, 5, 38, 38));
-    painter.setPen(QPen(QColor("#18212a"), 2.5));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawEllipse(QRectF(17, 7, 14, 34));
-    painter.drawLine(QPointF(8, 24), QPointF(40, 24));
-    return QIcon(pixmap);
-}
+using SampleReport = std::function<void(QString)>;
+using SampleProfile = std::function<void(Profile, SampleReport)>;
 
-std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link> &links)
+std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link> &links,
+                                 const QString &status, const SampleProfile &sample)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle("Расширенные настройки DNS");
+    dialog.setWindowTitle("Управление DNS");
     auto *layout = new QVBoxLayout(&dialog);
+    auto *tabs = new QTabWidget(&dialog);
+    layout->addWidget(tabs);
+    auto *settings = new QWidget(tabs);
+    auto *settingsLayout = new QVBoxLayout(settings);
+    tabs->addTab(settings, "Профили и настройки");
+    auto *diagnostics = new QWidget(tabs);
+    auto *diagnosticsLayout = new QVBoxLayout(diagnostics);
+    tabs->addTab(diagnostics, "Диагностика");
+    auto *current = new QLabel(status, diagnostics);
+    current->setWordWrap(true);
+    current->setTextFormat(Qt::PlainText);
+    current->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    diagnosticsLayout->addWidget(current);
+    auto *diagnosticForm = new QFormLayout;
+    auto *profileToCheck = new QComboBox(diagnostics);
+    profileToCheck->setAccessibleName("Профиль для проверки");
+    diagnosticForm->addRow("Профиль для проверки", profileToCheck);
+    diagnosticsLayout->addLayout(diagnosticForm);
+    auto *checkProfile = new QPushButton("Проверить серверы", diagnostics);
+    diagnosticsLayout->addWidget(checkProfile, 0, Qt::AlignLeft);
+    auto *results = new QPlainTextEdit(diagnostics);
+    results->setReadOnly(true);
+    results->setPlaceholderText("Результаты проверки");
+    results->setAccessibleName("Результаты проверки");
+    diagnosticsLayout->addWidget(results, 1);
+
     auto *form = new QFormLayout;
     auto *target = new QComboBox(&dialog);
+    target->setAccessibleName("Подключение");
     target->addItem("Автоматически (одно физическое подключение)", QString());
     for (const auto &link : links)
         target->addItem(label(link), link.uuid);
@@ -82,11 +100,12 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
         target->addItem("Недоступно · " + draft.targetUuid, draft.targetUuid);
     target->setCurrentIndex(target->findData(draft.targetUuid));
     form->addRow("Подключение", target);
-    layout->addLayout(form);
+    settingsLayout->addLayout(form);
 
-    layout->addWidget(new QLabel("Профили DNS", &dialog));
+    settingsLayout->addWidget(new QLabel("Профили DNS", &dialog));
     auto *list = new QListWidget(&dialog);
-    layout->addWidget(list, 1);
+    list->setAccessibleName("Профили DNS");
+    settingsLayout->addWidget(list, 1);
     auto *row = new QHBoxLayout;
     auto *edit = new QPushButton("Изменить…", &dialog);
     auto *remove = new QPushButton("Удалить", &dialog);
@@ -94,7 +113,8 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
     auto *down = new QPushButton("Ниже", &dialog);
     for (auto *button : {edit, remove, up, down})
         row->addWidget(button);
-    layout->addLayout(row);
+    settingsLayout->addLayout(row);
+    bool checking = false;
     const auto updateButtons = [&](int selected) {
         edit->setEnabled(selected >= 0);
         remove->setEnabled(selected >= 0);
@@ -103,10 +123,14 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
     };
     const auto reload = [&](int index) {
         list->clear();
-        for (const auto &profile : draft.profiles)
+        profileToCheck->clear();
+        for (const auto &profile : draft.profiles) {
             list->addItem(profile.name + (profile.tls ? " · DNS-over-TLS" : " · DNS"));
+            profileToCheck->addItem(profile.name);
+        }
         list->setCurrentRow(index);
         updateButtons(index);
+        checkProfile->setEnabled(!checking && !draft.profiles.isEmpty());
     };
     QObject::connect(list, &QListWidget::currentRowChanged, &dialog, updateButtons);
     const auto changeProfile = [&](int index) {
@@ -139,17 +163,35 @@ std::optional<Config> editConfig(QWidget *parent, Config draft, const QList<Link
     reload(draft.profiles.isEmpty() ? -1 : 0);
     auto *automatic = new QCheckBox("Автоматически переключать DNS после трёх ошибок подряд", &dialog);
     automatic->setChecked(draft.failover);
-    layout->addWidget(automatic);
+    settingsLayout->addWidget(automatic);
     auto *description = new QLabel("Проверяет следующие профили по списку и затем пробует DNS роутера.", &dialog);
     description->setWordWrap(true);
-    layout->addWidget(description);
+    settingsLayout->addWidget(description);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Save)->setText("Сохранить");
+    auto *save = buttons->button(QDialogButtonBox::Save);
+    save->setText("Сохранить");
     buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    dialog.resize(535, 380);
+    QObject::connect(checkProfile, &QPushButton::clicked, &dialog, [&] {
+        const auto index = profileToCheck->currentIndex();
+        if (index < 0 || checking)
+            return;
+        checking = true;
+        save->setEnabled(false);
+        checkProfile->setEnabled(false);
+        results->setPlainText("Проверка DNS…");
+        sample(draft.profiles[index], [&, result = QPointer(results)](QString text) {
+            if (!result)
+                return;
+            result->setPlainText(text);
+            checking = false;
+            save->setEnabled(true);
+            checkProfile->setEnabled(!draft.profiles.isEmpty());
+        });
+    });
+    dialog.resize(560, 440);
     if (dialog.exec() != QDialog::Accepted)
         return {};
     draft.targetUuid = target->currentData().toString();
@@ -227,7 +269,7 @@ public:
         auto *profiles = new QPushButton("Меню DNS", &window_);
         profiles->setMenu(&menu_);
         buttons->addWidget(profiles);
-        auto *settings = new QPushButton("Расширенные настройки…", &window_);
+        auto *settings = new QPushButton("Управление…", &window_);
         connect(settings, &QPushButton::clicked, this, [this] { settingsDialog(); });
         buttons->addWidget(settings);
         update();
@@ -271,12 +313,16 @@ public:
 private:
     enum class Job { Refresh, Apply, Router, Sample };
 
-    void start(Job job, int index = -1)
+    void start(Job job, std::optional<Profile> profile = {}, SampleReport report = {})
     {
-        if (worker_ || editing_ || closing_)
+        if (worker_ || (editing_ && job != Job::Sample) || closing_)
             return;
         const auto link = live_.target;
         if (job != Job::Refresh && !link) {
+            if (report) {
+                report("Нет выбранного активного физического подключения.");
+                return;
+            }
             message("Нет выбранного активного физического подключения.", true);
             update();
             showWindow();
@@ -290,16 +336,16 @@ private:
         cancel_.store(false);
         progress_ = job == Job::Refresh ? "Чтение состояния DNS…" :
                     job == Job::Sample ? "Проверка серверов DNS…" : "Проверка и применение DNS…";
-        worker_ = QThread::create([this, job, index, config, link, output, automatic] {
+        worker_ = QThread::create([this, job, config, link, output, automatic, profile] {
             try {
                 NetworkManager backend;
                 if (job == Job::Apply || job == Job::Router) {
                     failover_.reset();
                     output->operation = change(backend, *link,
-                        job == Job::Apply ? &config.profiles[index] : nullptr, cancel_);
+                        profile ? &*profile : nullptr, cancel_);
                 } else if (job == Job::Sample) {
                     QStringList lines;
-                    for (const auto &result : backend.check(config.profiles[index], *link, cancel_))
+                    for (const auto &result : backend.check(*profile, *link, cancel_))
                         lines.append(result.server.text() + " — "
                             + (result.error.isEmpty() ? QString("ответ получен") : result.error));
                     output->samples = lines.join('\n');
@@ -316,7 +362,7 @@ private:
                 output->live.state.reset();
             }
         });
-        connect(worker_, &QThread::finished, this, [this, output, job, link] {
+        connect(worker_, &QThread::finished, this, [this, output, link, report = std::move(report)] {
             worker_->deleteLater();
             worker_ = nullptr;
             progress_.clear();
@@ -333,17 +379,9 @@ private:
             update();
             if (output->operation && !output->operation->ok && !QSystemTrayIcon::supportsMessages())
                 showWindow();
-            if (!output->samples.isEmpty()) {
-                QMessageBox box(QMessageBox::Information, "Проверка серверов DNS",
-                    "Запрос example.com через " + label(*link) + ":\n\n" + output->samples,
-                    QMessageBox::Ok, window_.isVisible() ? &window_ : nullptr);
-                box.setTextFormat(Qt::PlainText);
-                editing_ = true;
-                box.exec();
-                editing_ = false;
-            }
-            if (job == Job::Sample && output->samples.isEmpty() && !live_.error.isEmpty())
-                showWindow();
+            if (report)
+                report(output->samples.isEmpty() ? live_.error
+                    : "Запрос example.com через " + label(*link) + ":\n\n" + output->samples);
         });
         worker_->start();
         if (job != Job::Refresh)
@@ -368,8 +406,12 @@ private:
             return;
         }
         editing_ = true;
-        const auto edited = editConfig(window_.isVisible() ? &window_ : nullptr, config_, live_.links);
+        const auto edited = editConfig(window_.isVisible() ? &window_ : nullptr, config_, live_.links,
+            summary_->text(), [this](Profile profile, SampleReport report) {
+                start(Job::Sample, std::move(profile), std::move(report));
+            });
         editing_ = false;
+        QTimer::singleShot(0, this, [this] { update(); });
         if (!edited || closing_)
             return;
         try {
@@ -442,8 +484,7 @@ private:
         const auto selected = live_.state ? selection(*live_.state, config_) : Selection{};
         const QColor color = needsReview_ || !live_.state || !masks.isEmpty() || (!selected.router && selected.profile < 0)
             ? QColor("#efba67") : selected.router ? QColor("#a6bac9") : QColor("#8addae");
-        tray_.setIcon(trayIcon(color));
-        window_.setWindowIcon(tray_.icon());
+        tray_.setIcon(trayStatusIcon(color));
         tray_.setToolTip(status.mid(0, 4).join('\n'));
 
         menu_.clear();
@@ -461,7 +502,7 @@ private:
         router->setChecked(selected.router);
         for (int i = 0; i < config_.profiles.size(); ++i) {
             auto *action = menu_.addAction(menuText("Применить " + config_.profiles[i].name),
-                this, [this, i] { start(Job::Apply, i); });
+                this, [this, i] { start(Job::Apply, config_.profiles[i]); });
             action->setCheckable(true);
             action->setChecked(i == selected.profile);
             action->setEnabled(available && live_.target.has_value());
@@ -469,13 +510,9 @@ private:
         menu_.addSeparator();
         menu_.addAction("Добавить DNS…", this, [this] { addDialog(); })
             ->setEnabled(available && configError_.isEmpty() && config_.profiles.size() < maxProfiles);
-        auto *manage = menu_.addMenu("Управление");
-        manage->addAction("Расширенные настройки…", this, [this] { settingsDialog(); })->setEnabled(available);
-        manage->addAction("Подробности DNS…", this, [this] { showWindow(); });
-        auto *samples = manage->addMenu("Проверить серверы");
-        samples->setEnabled(available && live_.target && !config_.profiles.isEmpty());
-        for (int i = 0; i < config_.profiles.size(); ++i)
-            samples->addAction(menuText(config_.profiles[i].name), this, [this, i] { start(Job::Sample, i); });
+        menu_.addAction("Управление…", this, [this] {
+            QTimer::singleShot(0, this, [this] { settingsDialog(); });
+        })->setEnabled(available);
         menu_.addAction("Выход", this, [this] { shutdown(); })->setEnabled(!closing_);
     }
 
@@ -538,7 +575,8 @@ int main(int argc, char **argv)
         return 1;
     QApplication app(argc, argv);
     app.setApplicationName("dns-switcher");
-    app.setDesktopFileName("org.ryoku.DnsSwitcher");
+    app.setDesktopFileName(appIconName);
+    app.setWindowIcon(appIcon());
     app.setApplicationDisplayName(title);
     app.setQuitOnLastWindowClosed(false);
     QCommandLineParser parser;

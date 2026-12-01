@@ -1,11 +1,14 @@
 import ipaddress
+import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from gi.repository import Gio, GLib
 
@@ -22,15 +25,17 @@ CHECKPOINT = "/checkpoint/1"
 UUID = "81f0a141-1642-33fb-b248-b0ff4de862da"
 V = GLib.Variant
 shutdown_test = "--shutdown" in sys.argv
+management_test = "--management" in sys.argv
+tray_test = shutdown_test or management_test
 physical_iface = "enp7s0"
-if shutdown_test and not Path(f"/sys/class/net/{physical_iface}/device").exists():
+if tray_test and not Path(f"/sys/class/net/{physical_iface}/device").exists():
     physical_iface = next(path.parent.name for path in Path("/sys/class/net").glob("*/device"))
-physical_index = socket.if_nametoindex(physical_iface) if shutdown_test else 2
+physical_index = socket.if_nametoindex(physical_iface) if tray_test else 2
 vpn_index = physical_index + 1
 
 assert os.environ["DBUS_SESSION_BUS_ADDRESS"] != os.environ.get("DBUS_SYSTEM_BUS_ADDRESS")
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-for name in (NM, RESOLVE) + (("org.freedesktop.portal.Desktop",) if shutdown_test else ()):
+for name in (NM, RESOLVE) + (("org.freedesktop.portal.Desktop",) if tray_test else ()):
     result = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                            "RequestName", V("(su)", (name, 4)), None, Gio.DBusCallFlags.NONE, 1500)
     assert result.unpack() == (1,)
@@ -51,6 +56,9 @@ errors = []
 events = []
 tray_owner = None
 clicked = False
+management_verified = False
+diagnostic_clicked = False
+accessible_windows = []
 
 
 def register(path, interface, properties=None, methods=None):
@@ -203,7 +211,8 @@ for active, device, conn_type, name in (
     ("/active/virtual", "/device/virtual", "802-3-ethernet", "Virtual Ethernet"),
 ):
     register(active, NM + ".Connection.Active", {
-        "State": ("u", 2), "Type": ("s", conn_type), "Vpn": ("b", False), "Devices": ("ao", [device]),
+        "State": ("u", lambda: 3 if diagnostic_clicked else 2), "Type": ("s", conn_type),
+        "Vpn": ("b", False), "Devices": ("ao", [device]),
         "Uuid": ("s", UUID), "Id": ("s", name), "Connection": ("o", SETTINGS),
     })
 for device, active, iface in ((DEVICE, ACTIVE, physical_iface), ("/device/virtual", "/active/virtual", "veth0")):
@@ -247,40 +256,107 @@ def use_tray():
                          "Get", V("(ss)", ("org.kde.StatusNotifierItem", "Menu")), None,
                          Gio.DBusCallFlags.NONE, 1500).unpack()[0]
     layout = bus.call_sync(tray_owner, menu, "com.canonical.dbusmenu", "GetLayout",
-                           V("(iias)", (0, 1, [])), None, Gio.DBusCallFlags.NONE, 1500).unpack()[1]
+                           V("(iias)", (0, 2, [])), None, Gio.DBusCallFlags.NONE, 1500).unpack()[1]
     if not any(props.get("label", "").startswith("Текущий DNS: DNS роутера") for _, props, _ in layout[2]):
         return
-    router = [item for item, props, _ in layout[2]
-              if props.get("label") == "DNS роутера" and props.get("enabled", True)]
-    if router:
+    action_label = "Управление…" if management_test else "DNS роутера"
+    actions = [(item, props, children) for item, props, children in layout[2]
+               if props.get("label") == action_label and props.get("enabled", True)]
+    if actions:
+        item, props, children = actions[0]
+        assert not children and props.get("children-display") != "submenu", props
         bus.call_sync(tray_owner, menu, "com.canonical.dbusmenu", "Event",
-                      V("(isvu)", (router[0], "clicked", V("i", 0), 0)), None,
+                      V("(isvu)", (item, "clicked", V("i", 0), 0)), None,
                       Gio.DBusCallFlags.NONE, 1500)
         clicked = True
+
+
+def descendants(node):
+    yield node
+    for index in range(node.get_child_count()):
+        child = node.get_child_at_index(index)
+        if child:
+            yield from descendants(child)
+
+
+def capture(name):
+    output = os.environ.get("DNS_SWITCHER_SCREENSHOTS")
+    if not output:
+        return
+    with tempfile.TemporaryDirectory() as capture_dir:
+        env = {**os.environ, "XDG_PICTURES_DIR": capture_dir}
+        subprocess.run(["weston-screenshooter"], env=env, check=True, timeout=4)
+        screenshot, = Path(capture_dir).glob("wayland-screenshot-*.png")
+        shutil.copyfile(screenshot, Path(output) / name)
+
+
+def verify_management():
+    global management_verified, diagnostics_opened, diagnostic_clicked
+    desktop = Atspi.get_desktop(0)
+    if not desktop:
+        return
+    apps = [desktop.get_child_at_index(index) for index in range(desktop.get_child_count())]
+    nodes = [node for app in apps if app and app.get_process_id() == process.pid for node in descendants(app)]
+    accessible_windows[:] = [(node.get_name(), node.get_role_name()) for node in nodes]
+    dialogs = [node for node in nodes if node.get_name().startswith("Управление DNS") and node.get_role() == Atspi.Role.DIALOG
+               and node.get_state_set().contains(Atspi.StateType.SHOWING)]
+    if not dialogs:
+        return
+    visible = {node.get_name(): node for node in descendants(dialogs[0])
+               if node.get_state_set().contains(Atspi.StateType.SHOWING)}
+    if not diagnostics_opened:
+        assert {"Профили DNS", "Подключение", "Изменить…", "Удалить", "Выше", "Ниже",
+                "Автоматически переключать DNS после трёх ошибок подряд", "Диагностика"}.issubset(visible), visible.keys()
+        capture("management-profiles.png")
+        diagnostics = visible["Диагностика"]
+        assert diagnostics.do_action(0)
+        diagnostics_opened = True
+        return
+    if "Проверить серверы" not in visible:
+        return
+    assert {"Профиль для проверки", "Результаты проверки"}.issubset(visible), visible.keys()
+    if not diagnostic_clicked:
+        checker = visible["Проверить серверы"]
+        assert checker.get_state_set().contains(Atspi.StateType.ENABLED)
+        capture("management-diagnostics.png")
+        # Retire the private active object so the check fails before opening a DNS socket.
+        diagnostic_clicked = True
+        assert checker.do_action(0)
+        return
+    result = Atspi.Text.get_text(visible["Результаты проверки"].get_text_iface(), 0, -1)
+    if "Физический интерфейс или активный UUID изменились" not in result:
+        return
+    management_verified = True
+    process.terminate()
 
 
 def poll():
     if process.poll() is not None:
         loop.quit()
         return False
-    if shutdown_test:
+    if tray_test:
         try:
             use_tray()
+            if management_test and clicked and not management_verified:
+                verify_management()
         except Exception as error:
             errors.append(str(error))
             process.kill()
+            loop.quit()
+            return False
     return True
 
 
 def timeout():
     process.kill()
-    errors.append("Private D-Bus fixture timed out.")
+    errors.append(f"Private D-Bus fixture timed out. Clicked: {clicked}. Accessibility: {accessible_windows!r}")
     loop.quit()
     return False
 
 
 with tempfile.TemporaryDirectory() as temporary:
-    if shutdown_test:
+    registry = None
+    if tray_test:
         watcher = "org.kde.StatusNotifierWatcher"
         bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                       "RequestName", V("(su)", (watcher, 4)), None, Gio.DBusCallFlags.NONE, 1500)
@@ -294,17 +370,56 @@ with tempfile.TemporaryDirectory() as temporary:
         env = {**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
                "XDG_CONFIG_HOME": temporary, "XDG_RUNTIME_DIR": str(runtime),
                "WAYLAND_DISPLAY": str(wayland), "QT_QPA_PLATFORM": "wayland"}
+        if management_test:
+            import gi
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi
+
+            assert os.environ.get("AT_SPI_BUS_ADDRESS") is None
+            diagnostics_opened = False
+            env["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "1"
+            env["AT_SPI_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+            os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
+            registry = subprocess.Popen(["/usr/lib/at-spi2-registryd"], env=env)
+            for attempt in range(50):
+                reply = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                      "NameHasOwner", V("(s)", ("org.a11y.atspi.Registry",)), None,
+                                      Gio.DBusCallFlags.NONE, 1500)
+                if reply.unpack()[0]:
+                    break
+                assert registry.poll() is None
+                time.sleep(0.02)
+            else:
+                raise RuntimeError("The private accessibility registry did not start.")
+            config = Path(temporary) / "dns-switcher" / "profiles.json"
+            config.parent.mkdir()
+            config.write_text(json.dumps({
+                "version": 1, "failover": False, "targetUuid": "", "profiles": [
+                    {"name": "Проверочный профиль", "tls": False, "servers": ["192.0.2.53"]},
+                ],
+            }))
+            original_config = config.read_bytes()
+            Atspi.init()
         process = subprocess.Popen(["./build/dns-switcher"], env=env)
     else:
         process = subprocess.Popen(["./build/tests", "--wire"])
     GLib.timeout_add(30, poll)
     GLib.timeout_add_seconds(12, timeout)
-    loop.run()
+    try:
+        loop.run()
+    finally:
+        if registry is not None:
+            registry.terminate()
+            registry.wait(timeout=3)
     assert process.wait() == 0, errors
     assert not errors, errors
     if shutdown_test:
         assert clicked and events == ["checkpoint", "apply", "rollback"], events
         assert snapshot is None and saved == original and applied == original
         print("PASS Wayland tray shutdown while a private D-Bus DNS change was pending")
+    elif management_test:
+        assert clicked and management_verified and not events, events
+        assert config.read_bytes() == original_config
+        print("PASS private tray Management click opened both tabs and ran an isolated diagnostics check")
     else:
         assert events == ["checkpoint", "apply", "scoped", "system", "save", "rollback", "checkpoint", "destroy"], events
