@@ -251,7 +251,6 @@ std::optional<Result> Failover::tick(Backend &backend, const Config &config, con
             return {};
         }
     } catch (const std::exception &) {
-        // A failed system lookup counts toward the consecutive-failure threshold.
     }
     if (cancel.load() || tried_ || ++failures_ < 3)
         return {};

@@ -1,10 +1,12 @@
-# DNS Switcher для Ryoku
+# DNS Switcher for Linux
 
-DNS Switcher переключает DNS на активном физическом Ethernet или Wi‑Fi подключении NetworkManager. Если активно одно такое подключение, оно выбирается автоматически. Если их несколько, выберите нужное в настройках. Приложение хранит выбор по UUID и показывает DNS, который systemd-resolved видит на выбранном интерфейсе.
+A C++ and Qt tray app for switching DNS profiles on a NetworkManager-managed Ethernet or Wi-Fi connection. Pick a resolver profile, apply it, and see which servers the selected link and the system resolver actually use.
 
-## Сборка и запуск
+Changing a profile creates a NetworkManager checkpoint. The app probes the selected link and checks the system resolver before committing. If verification fails, it rolls back. DNS-over-TLS diagnostics check certificate trust and the configured server name.
 
-Требуются компилятор C++20, Make, pkg-config и Qt 6 Widgets, Network и DBus. Для переключения нужны NetworkManager с D-Bus API `Update2` и `VersionId`, systemd-resolved, подключённый к NetworkManager, и агент Polkit в пользовательской сессии. Сборка и запуск проверены с Qt 6.12.1, NetworkManager 1.58.1 и systemd 262.
+## Build and run
+
+Requires Linux, a C++20 compiler, Make, pkg-config, and Qt 6 Widgets, Network, and DBus. To change DNS, the session also needs NetworkManager with `Update2` and `VersionId`, systemd-resolved integrated with NetworkManager, and a Polkit agent.
 
 ```sh
 make -j4
@@ -12,40 +14,21 @@ make -j4
 ./build/dns-switcher --status
 ```
 
-`--status` выводит состояние выбранного подключения в JSON и сразу завершает работу. В Ryoku открыть приложение можно через **Super+Space** после пользовательской установки. Установка копирует бинарник в `~/.local/bin` и добавляет ярлык и значки в `applications` и `icons/hicolor` внутри `$XDG_DATA_HOME` или `~/.local/share`. Каталог с бинарником должен быть в `PATH` графической сессии.
+`--status` prints the selected connection and resolver state as JSON and exits. Run `make install` for a per-user binary, desktop entry, and tray icons. On Ryoku, launch it with **Super+Space** after installation. Run `make uninstall` to remove those files. Profile settings live in `$XDG_CONFIG_HOME/dns-switcher/profiles.json` or `~/.config/dns-switcher/profiles.json`.
 
-```sh
-make install
-make uninstall
-```
+## Tray workflow
 
-Для временной установки укажите `DESTDIR`. Профили хранятся в каталоге `dns-switcher` внутри `$XDG_CONFIG_HOME` или `~/.config` как `profiles.json` и сохраняются при удалении приложения.
+1. Open **Добавить DNS…** to save an IPv4, IPv6, or DNS-over-TLS profile.
+2. Select **Применить** to switch, or **DNS роутера** to restore the resolver settings supplied by the network.
+3. Open **Управление… → Диагностика** to inspect resolver state and probe the selected profile. If multiple physical links are active, select the target connection in settings.
 
-## Меню трея
+Optional failover is off by default. After repeated system resolver failures, it tests the next configured profiles and then tries network-provided DNS. The app pauses failover when a competing DNS route is detected.
 
-- **Добавить DNS…** сохраняет профиль. Введите основной и, при необходимости, резервный IPv4 или IPv6 адрес. Для DNS-over-TLS укажите имя TLS в отдельном поле. **Подставить MagicDNS** заполняет адреса и имя TLS из примера MagicDNS. Дополнительные IP и отдельные имена TLS для отдельных серверов доступны в раскрывающейся секции.
-- **Применить** рядом с именем профиля запускает проверку и переключение. **DNS роутера** убирает пользовательские серверы на выбранном подключении и включает получение DNS из DHCP или IPv6 Router Advertisements, если их предоставляет сеть.
-- **Управление…** открывает окно с вкладками **Профили и настройки** и **Диагностика**. В первой можно редактировать и упорядочивать профили, выбирать подключение и менять автоматическое переключение. Диагностика показывает состояние DNS и проверяет `example.com` через каждый сервер выбранного профиля. Для DoT она сверяет доверие и имя сертификата.
-- Автоматическое переключение выключено по умолчанию. После трёх ошибок системного DNS подряд приложение проверяет следующие профили по списку и затем пробует DNS роутера. Профиль должен совпадать с фактическим состоянием. При конкурирующем маршруте DNS, например `tun_incy` с доменом `~.`, автоматическое переключение приостанавливается.
-
-Приложение запрашивает права через NetworkManager и применяет изменения под контрольной точкой с таймером 120 секунд. Сначала оно проверяет DNS на выбранном интерфейсе и запрашивает то же имя через системный resolver без кеша. Лишь затем сохраняет настройки. Если отвечает только другой интерфейс, изменение откатывается. Если выбранный интерфейс и системный DNS отвечают по разным маршрутам, результат показывает второй маршрут явно.
-
-При выходе во время операции приложение отменяет проверку и ожидает отката. Резервный таймер NetworkManager действует, пока работает тот же процесс NetworkManager. При ошибке подтверждения отката приложение показывает исходную ошибку и приостанавливает автоматическое переключение.
-
-## Проверки
-
-Для тестов дополнительно нужны Python 3 с PyGObject, OpenSSL и `dbus-run-session`.
+## Tests
 
 ```sh
 make test
 desktop-file-validate packaging/org.ryoku.DnsSwitcher.desktop
 ```
 
-В сессии Ryoku доступна проверка регистрации значка и меню без изменения DNS, а также проверка завершения работы в момент применения DNS на изолированной шине D-Bus. Вторая команда использует активный Wayland-сеанс и название физического интерфейса для проверки выбора. Работу сервисов в ней имитируют тестовые объекты.
-
-```sh
-python3 tests/tray_smoke.py
-dbus-run-session -- python3 tests/dbus_fixture.py --shutdown
-```
-
-Для отдельной проверки открытия окна **Управление…** через D-Bus используйте `sh tests/management_smoke.sh`. Нужны Weston, AT-SPI и PyGObject с типами AT-SPI. Фикстура запускает изолированный Wayland-сеанс и сверяет видимые элементы обеих вкладок.
+The test suite includes profile editing, resolver probes, and a simulated D-Bus environment. It also needs Python 3 with PyGObject, OpenSSL, and `dbus-run-session`. The [tray smoke test](tests/tray_smoke.py) uses a graphical session. The [management smoke test](tests/management_smoke.sh) additionally uses Weston and AT-SPI.
